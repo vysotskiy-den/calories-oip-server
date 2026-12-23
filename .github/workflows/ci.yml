@@ -1,0 +1,327 @@
+name: CI/CD
+
+# lint-test ─▶ image (matrix: linux/amd64 on x86 runner, linux/arm64 on ARM runner)
+#                 build ─▶ size ─▶ run (4 CPU/16 GB) ─▶ smoke ─▶ fuzz ─▶ SBOM ─▶ Trivy ─▶ push by digest
+#            ─▶ publish: merge both digests into one multi-platform tag in GHCR, verify it
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_VERSION: "0.9.8"
+  LOCAL_IMAGE: calories-oip:ci
+  # Resources the grader gives the container.
+  TEST_CPUS: "4"
+  TEST_MEMORY: 16g
+
+jobs:
+  # --------------------------------------------------------------------------
+  lint-test:
+    name: Lint & unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+
+      - name: Install dependencies (locked)
+        run: uv sync --frozen
+
+      - name: Ruff
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: requirements.txt matches uv.lock
+        run: |
+          uv export --frozen --no-default-groups --no-emit-project -o requirements.txt
+          git diff --exit-code requirements.txt
+
+      - name: Runtime dependency closure (allowlist roots)
+        run: uv run python scripts/check_sbom.py --print-allowed
+
+      - name: Pytest
+        run: uv run pytest --junitxml=reports/pytest.xml
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pytest-report
+          path: reports/
+
+  # --------------------------------------------------------------------------
+  image:
+    name: Image ${{ matrix.platform }}
+    needs: lint-test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Image name (GHCR requires lowercase)
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: ${{ env.UV_VERSION }}
+          enable-cache: true
+
+      - name: Install test tooling
+        run: uv sync --frozen
+
+      - uses: docker/setup-buildx-action@v4
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+
+      # ---- build natively for this runner's platform and test it as shipped
+      - name: Build ${{ matrix.platform }}
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: ${{ env.LOCAL_IMAGE }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+
+      - name: Image size < 1 GB
+        run: |
+          size=$(docker image inspect "$LOCAL_IMAGE" --format '{{.Size}}')
+          arch=$(docker image inspect "$LOCAL_IMAGE" --format '{{.Os}}/{{.Architecture}}')
+          echo "$arch: $((size / 1024 / 1024)) MiB uncompressed"
+          echo "### $arch image: $((size / 1024 / 1024)) MiB uncompressed" >> "$GITHUB_STEP_SUMMARY"
+          test "$size" -lt 1000000000
+
+      - name: Start container (4 CPU / 16 GB, read-only FS, no capabilities)
+        run: |
+          docker run -d --name oip -p 8080:8080 \
+            --cpus "$TEST_CPUS" --memory "$TEST_MEMORY" \
+            --read-only --cap-drop ALL --security-opt no-new-privileges \
+            "$LOCAL_IMAGE"
+          for _ in $(seq 1 30); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' oip)
+            [ "$status" = healthy ] && break
+            sleep 2
+          done
+          docker inspect --format 'health: {{.State.Health.Status}}' oip
+          test "$status" = healthy
+
+      - name: Smoke test
+        run: |
+          set -x
+          curl -fsS localhost:8080/v2/health/live
+          curl -fsS localhost:8080/v2/health/ready
+          curl -fsS localhost:8080/v2/models/calories
+          curl -fsS localhost:8080/v2/models/calories/infer \
+            -H 'Content-Type: application/json' \
+            -d '{"inputs":[{"name":"features","shape":[1,7],"datatype":"FP32","data":[1,28,175,72,30,145,40.5]}]}' \
+            | tee /tmp/out.json
+          python3 -c "import json; v=json.load(open('/tmp/out.json'))['outputs'][0]['data'][0]; assert abs(v-323.8)<0.1, v"
+          # an invalid request must be a 4xx, never a 5xx
+          code=$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/v2/models/calories/infer \
+            -H 'Content-Type: application/json' -d '{"inputs":[{"name":"features"}]}')
+          test "$code" = 400
+
+      # Every Schemathesis check except positive_data_acceptance: JSON Schema
+      # cannot express "len(data) == shape[0] * 7", so a schema-valid but
+      # self-contradictory tensor is (correctly, per OIP) rejected with 400. See README.
+      - name: Fuzz the running container (Schemathesis)
+        run: |
+          uv run schemathesis run http://localhost:8080/openapi.json \
+            --checks all --exclude-checks positive_data_acceptance \
+            --mode all --max-examples 300 \
+            --report junit,har --report-dir reports/schemathesis
+
+      - name: No server errors in container logs
+        if: always()
+        run: |
+          mkdir -p reports
+          docker logs oip > reports/container.log 2>&1 || true
+          tail -n 20 reports/container.log
+          ! grep -E 'Traceback|" 5[0-9][0-9] ' reports/container.log
+
+      - name: Generate SBOM (syft)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ env.LOCAL_IMAGE }}
+          format: syft-json
+          output-file: reports/sbom.syft.json
+          upload-artifact: false
+
+      - name: SBOM contains only allowed Python packages
+        run: |
+          {
+            echo '```'
+            uv run python scripts/check_sbom.py reports/sbom.syft.json
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          uv run python scripts/check_sbom.py reports/sbom.syft.json > /dev/null
+
+      - name: Vulnerability scan (Trivy, fail on fixable CRITICAL)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ env.LOCAL_IMAGE }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: verification-${{ matrix.arch }}
+          path: reports/
+
+      # ---- push this platform's image by digest (tags are added in "publish")
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push ${{ matrix.platform }} by digest (with SBOM + provenance attestations)
+        id: push
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha,scope=${{ matrix.arch }}
+
+      - name: Export digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest="${{ steps.push.outputs.digest }}"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+
+      - uses: actions/upload-artifact@v7
+        if: github.event_name != 'pull_request'
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # --------------------------------------------------------------------------
+  publish:
+    name: Publish multi-platform image
+    needs: image
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Image name (GHCR requires lowercase)
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        env:
+          DOCKER_METADATA_ANNOTATIONS_LEVELS: index
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,format=short
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+          annotations: |
+            org.opencontainers.image.title=calories-oip-server
+            org.opencontainers.image.description=Open Inference Protocol v2 REST server for the calories-burned-predictor ONNX model
+            org.opencontainers.image.licenses=MIT
+
+      - name: Create multi-platform tags from the tested digests
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          args=()
+          while read -r tag; do args+=(--tag "$tag"); done \
+            < <(jq -r '.tags[]' <<<"$DOCKER_METADATA_OUTPUT_JSON")
+          while read -r annotation; do args+=(--annotation "$annotation"); done \
+            < <(jq -r '.annotations[]' <<<"$DOCKER_METADATA_OUTPUT_JSON")
+          docker buildx imagetools create "${args[@]}" $(printf "$IMAGE@sha256:%s " *)
+
+      - name: Verify published image (platforms, size < 1 GB, anonymous pull)
+        env:
+          TAG: ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
+        run: |
+          docker buildx imagetools inspect "$TAG"
+          index=$(docker buildx imagetools inspect "$TAG" --raw)
+          {
+            echo "### Published \`$TAG\`"
+            echo '```'
+            jq -r '.tags[]' <<<"$DOCKER_METADATA_OUTPUT_JSON"
+            echo '```'
+            echo "| platform | compressed size in registry |"
+            echo "|---|---|"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for arch in amd64 arm64; do
+            manifest=$(jq -r --arg a "$arch" \
+              '.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest' <<<"$index")
+            test -n "$manifest"
+            bytes=$(docker buildx imagetools inspect "$IMAGE@$manifest" --raw \
+              | jq '([.layers[].size] | add) + .config.size')
+            echo "linux/$arch: $((bytes / 1024 / 1024)) MiB compressed"
+            echo "| linux/$arch | $((bytes / 1024 / 1024)) MiB |" >> "$GITHUB_STEP_SUMMARY"
+            test "$bytes" -lt 1000000000
+          done
+          # pull anonymously, exactly as the grader will
+          docker logout ghcr.io
+          for platform in linux/amd64 linux/arm64; do
+            docker pull --quiet --platform "$platform" "$TAG" || {
+              echo "::warning::anonymous pull failed: make the GHCR package public (Package settings -> Change visibility)"
+              break
+            }
+          done

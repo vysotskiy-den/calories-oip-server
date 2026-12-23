@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+schemathesis-report/
+sbom*.json
+loadtest/results/*
+!loadtest/results/.gitkeep
+.schemathesis/

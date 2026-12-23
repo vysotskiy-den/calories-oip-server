@@ -1,0 +1,51 @@
+[project]
+name = "calories-oip-server"
+version = "1.0.0"
+description = "Open Inference Protocol (v2, REST) server for the calories-burned-predictor ONNX model"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+license = "MIT"
+# Runtime dependencies. Only packages from the course allowlist
+# (fastapi, uvicorn, grpcio, onnx, safetensors) may be listed here:
+# the image SBOM is checked against them (scripts/check_sbom.py).
+dependencies = [
+    "fastapi>=0.168,<1",
+    "uvicorn>=0.58,<1",
+    "onnx>=1.24,<2",
+]
+
+[dependency-groups]
+dev = [
+    "httpx2>=2.18",
+    "onnxruntime>=1.32",
+    "pytest>=9.2",
+    "ruff>=0.17",
+    "schemathesis>=4.36",
+]
+# Only needed by scripts/build_model.py to rebuild models/calories/1/model.onnx.
+convert = ["torch>=2.11"]
+# Load testing, runs outside the container.
+load = ["locust>=2.48"]
+
+[tool.uv]
+default-groups = ["dev"]
+package = false
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
