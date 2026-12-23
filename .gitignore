@@ -6,6 +6,6 @@ __pycache__/
 .hypothesis/
 schemathesis-report/
 sbom*.json
-loadtest/results/*
-!loadtest/results/.gitkeep
+# raw load-test results are committed, except the per-request access logs (100+ MB)
+loadtest/results/**/container.log
 .schemathesis/
