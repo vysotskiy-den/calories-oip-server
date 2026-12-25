@@ -85,7 +85,8 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Image name (GHCR requires lowercase)
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+        # -hw2: a separate package, so the image graded as HW1 is never retagged from this branch
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}-hw2" >> "$GITHUB_ENV"
 
       - uses: astral-sh/setup-uv@v10.4.2
         with:
@@ -250,7 +251,8 @@ jobs:
       packages: write
     steps:
       - name: Image name (GHCR requires lowercase)
-        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+        # -hw2: a separate package, so the image graded as HW1 is never retagged from this branch
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}-hw2" >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@v8
         with:

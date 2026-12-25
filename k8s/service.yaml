@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: inference
+  labels:
+    app.kubernetes.io/name: inference
+    app.kubernetes.io/part-of: inference
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: inference
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

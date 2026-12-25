@@ -112,6 +112,7 @@ class RequestSchemas:
 
     inference_request: type[BaseModel]
     input_models: dict[str, type[BaseModel]]
+    feature_names: list[str]
 
 
 def _input_model(
@@ -242,7 +243,7 @@ def build_request_schemas(model: OnnxModel, max_batch_size: int) -> RequestSchem
                 raise ValueError("all inputs must have the same batch size")
             return self
 
-    return RequestSchemas(InferenceRequest, input_models)
+    return RequestSchemas(InferenceRequest, input_models, feature_names)
 
 
 def _example_request(model: OnnxModel) -> dict[str, Any]:

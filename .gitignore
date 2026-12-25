@@ -9,3 +9,6 @@ sbom*.json
 # raw load-test results are committed, except the per-request access logs (100+ MB)
 loadtest/results/**/container.log
 .schemathesis/
+
+# Reports written by the hw2 course checker
+/hw2-*.json

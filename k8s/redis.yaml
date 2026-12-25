@@ -1,0 +1,116 @@
+# Test feature store. In-memory only: the features are seeded again on every start.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: inference-db
+  labels:
+    app.kubernetes.io/part-of: inference
+type: Opaque
+stringData:
+  # Local test database only; the checker replaces it with a random value.
+  password: local-test-only
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: inference-redis-seed
+  labels:
+    app.kubernetes.io/part-of: inference
+data:
+  # <user_id>.json is stored under features:<user_id>
+  user-1.json: '{"Gender": 1, "Age": 28, "Height": 175, "Weight": 72}'
+  user-2.json: '{"Gender": 0, "Age": 45, "Height": 160, "Weight": 60}'
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inference-redis
+  labels:
+    app.kubernetes.io/name: inference-redis
+    app.kubernetes.io/part-of: inference
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: inference-redis
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: inference-redis
+        app.kubernetes.io/part-of: inference
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: redis
+          image: redis:7.4.2-alpine
+          command: [redis-server]
+          args: [--requirepass, $(REDISCLI_AUTH), --save, "", --appendonly, "no"]
+          ports:
+            - name: redis
+              containerPort: 6379
+          env:
+            # redis-cli reads the password from this variable
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: inference-db
+                  key: password
+          lifecycle:
+            postStart:
+              exec:
+                command:
+                  - sh
+                  - -ec
+                  - |
+                    until redis-cli ping | grep -q PONG; do sleep 0.2; done
+                    for file in /seed/*.json; do
+                      redis-cli -x SET "features:$(basename "$file" .json)" < "$file"
+                    done
+          readinessProbe:
+            exec:
+              command: [sh, -c, 'redis-cli ping | grep -q PONG']
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: redis}
+            periodSeconds: 10
+          resources:
+            requests: {cpu: 20m, memory: 16Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: seed
+              mountPath: /seed
+              readOnly: true
+      volumes:
+        - name: seed
+          configMap:
+            name: inference-redis-seed
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: inference-redis
+  labels:
+    app.kubernetes.io/name: inference-redis
+    app.kubernetes.io/part-of: inference
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: inference-redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis

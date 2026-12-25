@@ -1,0 +1,53 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: inference-config
+  labels:
+    app.kubernetes.io/part-of: inference
+data:
+  MODEL_NAME: calories
+  MODEL_PATH: /models/calories/1/model.onnx
+  # The keys below are read by the course checker when it tests a live Deployment.
+  UPDATE_IMAGE: ghcr.io/vysotskiy-den/calories-oip-server-hw2:1.2.0
+  # Same as examples/request.json
+  request.json: |
+    {
+      "id": "example-1",
+      "inputs": [
+        {
+          "name": "features",
+          "shape": [2, 7],
+          "datatype": "FP32",
+          "data": [
+            1, 28, 175, 72, 30, 145, 40.5,
+            0, 45, 160, 60, 10, 90, 39.5
+          ]
+        }
+      ]
+    }
+  # The checker starts its own Redis with a temporary password, points hostEnv and
+  # passwordEnv at it, stores `initial`, then `changed`, and compares the output.
+  # `request` is the same as examples/request-db.json
+  db.json: |
+    {
+      "hostEnv": "FEATURE_DB_HOST",
+      "passwordEnv": "FEATURE_DB_PASSWORD",
+      "key": "features:user-1",
+      "initial": "{\"Gender\": 1, \"Age\": 28, \"Height\": 175, \"Weight\": 72}",
+      "changed": "{\"Gender\": 1, \"Age\": 28, \"Height\": 175, \"Weight\": 95}",
+      "output": "calories",
+      "before": [323.8019104003906],
+      "after": [333.9351501464844],
+      "request": {
+        "id": "example-db",
+        "parameters": {"user_id": "user-1"},
+        "inputs": [
+          {
+            "name": "features",
+            "shape": [1, 7],
+            "datatype": "FP32",
+            "data": [0, 0, 0, 0, 30, 145, 40.5]
+          }
+        ]
+      }
+    }

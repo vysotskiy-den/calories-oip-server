@@ -1,0 +1,66 @@
+# Puts the model on the volume at MODEL_PATH. No ttlSecondsAfterFinished: the finished
+# Job is the evidence that the model was downloaded once and not again by new replicas.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: model-download
+  labels:
+    app.kubernetes.io/part-of: inference
+spec:
+  backoffLimit: 5
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: model-download
+        app.kubernetes.io/part-of: inference
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: download
+          image: curlimages/curl:8.16.0
+          command: [sh, -euc]
+          args:
+            - |
+              check() { echo "$MODEL_SHA256  $1" | sha256sum -c -; }
+              if [ -f "$MODEL_PATH" ] && check "$MODEL_PATH"; then
+                echo "already downloaded"
+                exit 0
+              fi
+              mkdir -p "$(dirname "$MODEL_PATH")"
+              curl -fsSL --retry 5 --retry-all-errors --max-time 60 -o "$MODEL_PATH.part" "$MODEL_URL"
+              check "$MODEL_PATH.part"
+              mv "$MODEL_PATH.part" "$MODEL_PATH"  # atomic: replicas never see a partial file
+          env:
+            - name: MODEL_URL
+              value: https://raw.githubusercontent.com/vysotskiy-den/calories-oip-server/v1.0.0/models/calories/1/model.onnx
+            - name: MODEL_SHA256
+              value: eafcb6904a5628330ff6820bdc988e7c3cb73e66866334a938902330dab44dfa
+            - name: MODEL_PATH
+              valueFrom:
+                configMapKeyRef:
+                  name: inference-config
+                  key: MODEL_PATH
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 64Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: model
+              mountPath: /models
+      volumes:
+        - name: model
+          persistentVolumeClaim:
+            claimName: inference-data

@@ -1,0 +1,12 @@
+{
+  "id": "example-db",
+  "parameters": {"user_id": "user-1"},
+  "inputs": [
+    {
+      "name": "features",
+      "shape": [1, 7],
+      "datatype": "FP32",
+      "data": [0, 0, 0, 0, 30, 145, 40.5]
+    }
+  ]
+}

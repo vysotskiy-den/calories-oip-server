@@ -28,7 +28,8 @@ docker run --rm -p 8080:8080 ghcr.io/vysotskiy-den/calories-oip-server:latest
 5. [CI/CD](#cicd)
 6. [Зависимости и SBOM](#зависимости-и-sbom)
 7. [Нагрузочное тестирование](#нагрузочное-тестирование)
-8. [Структура репозитория](#структура-репозитория)
+8. [Kubernetes (ДЗ2)](#kubernetes-дз2)
+9. [Структура репозитория](#структура-репозитория)
 
 ## Модель
 
@@ -113,6 +114,7 @@ $ curl -s localhost:8080/v2/models/calories/infer -H 'Content-Type: application/
 | 400 | невалидный JSON, нарушение схемы, неверные имя, тип или форма тензора, `data` не соответствует `shape`, NaN/Infinity, значение вне диапазона float32, батч > 1024 |
 | 404 | неизвестная модель, версия или путь |
 | 405 | неверный HTTP-метод (с заголовком `Allow`) |
+| 503 | база признаков недоступна (только для запросов с `parameters.user_id`) |
 | 413 | тело запроса > 1 МиБ (проверяется и по `Content-Length`, и при chunked-передаче) |
 
 ## Устойчивость к фаззингу
@@ -169,6 +171,8 @@ docker run --rm -p 8080:8080 --cpus 4 --memory 16g calories-oip:local
 | `MODEL_PATH` | `/srv/models/calories/1/model.onnx` | |
 | `MAX_BATCH_SIZE` | `1024` | |
 | `MAX_BODY_BYTES` | `1048576` | |
+| `FEATURE_DB_HOST` / `FEATURE_DB_PORT` | – / `6379` | Redis с признаками; без хоста запросы с `user_id` получают 400 |
+| `FEATURE_DB_PASSWORD` | – | пароль Redis |
 | `LOG_LEVEL` | `info` | |
 | `ACCESS_LOG` | `true` | |
 
@@ -335,6 +339,86 @@ uv run --group load python loadtest/analyze.py sustained
 настройками по умолчанию (access-лог включён). Отключение лога (`ACCESS_LOG=0`) — очевидный резерв пропускной
 способности, но отдельно не измерялось.
 
+## Kubernetes (ДЗ2)
+
+Ветка `hw2`, образ `ghcr.io/vysotskiy-den/calories-oip-server-hw2`. Манифесты лежат в [`k8s/`](k8s/), параметры
+проверки в [`check.yaml`](check.yaml), примеры запросов в [`examples/`](examples/).
+
+| Объект | Имя | Что делает |
+|---|---|---|
+| Deployment | `inference` | 2 реплики, образ `1.1.0`, requests 100m / 128Mi, limits 1 CPU / 256Mi |
+| Service | `inference` | ClusterIP, порт 80 → 8080 |
+| ConfigMap | `inference-config` | `MODEL_NAME`, `MODEL_PATH`; `UPDATE_IMAGE`, `request.json`, `db.json` для скрипта проверки |
+| PVC | `inference-data` | файлы модели, реплики монтируют том только для чтения |
+| Job | `model-download` | один раз скачивает модель и сверяет SHA-256 |
+| HPA | `inference` | 2–3 реплики, цель 60 % CPU |
+| Secret | `inference-db` | пароль базы признаков |
+| Deployment, Service, ConfigMap | `inference-redis`, `inference-redis-seed` | тестовая база признаков (Redis) и её начальные данные |
+
+### Развернуть
+
+Нужны Docker, `kubectl` и [kind](https://kind.sigs.k8s.io). Для HPA в кластере должен быть metrics-server.
+
+```bash
+kind create cluster --config cluster/kind.yaml
+kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.9.2/components.yaml
+# только для kind: у kubelet самоподписанный сертификат
+kubectl -n kube-system patch deployment metrics-server --type=json \
+  -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+
+kubectl create namespace mlops-hw2
+kubectl config set-context --current --namespace=mlops-hw2
+kubectl apply -f k8s/
+kubectl rollout status deployment/inference
+```
+
+### Inference-запрос
+
+```bash
+kubectl port-forward service/inference 8080:80 &
+curl -s localhost:8080/v2/models/calories
+curl -s localhost:8080/v2/models/calories/infer -H 'Content-Type: application/json' -d @examples/request.json
+# "outputs":[{"name":"calories","datatype":"FP32","shape":[2,1],"data":[323.8019104003906,46.516109466552734]}]
+```
+
+Внутри кластера сервис доступен по адресу `http://inference.mlops-hw2.svc`.
+
+### Модель и пробы
+
+* `MODEL_PATH` указывает на том, а не на копию модели внутри образа. Пока Job не закончил, init-контейнер ждёт файл;
+  он появляется атомарно (`mv`), поэтому частично скачанную модель реплика не увидит.
+* Сервер открывает порт только после загрузки и самопроверки модели, поэтому `/v2/health/ready` отвечает 200 лишь
+  тогда, когда модель загружена. Проба не содержит имени модели: иначе смена `MODEL_NAME` сломала бы её.
+* После смены `MODEL_NAME` в ConfigMap нужен перезапуск: `kubectl rollout restart deployment/inference`.
+
+### Обновление и откат
+
+`1.1.0` и `1.2.0` отличаются только номером версии, он виден в метаданных модели как `parameters.server_version`.
+
+```bash
+kubectl set image deployment/inference inference=ghcr.io/vysotskiy-den/calories-oip-server-hw2:1.2.0
+kubectl rollout status deployment/inference   # server_version: 1.2.0
+kubectl rollout undo deployment/inference     # server_version: 1.1.0
+```
+
+### База признаков
+
+Если в запросе есть `parameters.user_id`, сервис читает из Redis ключ `features:<user_id>` (JSON-объект) и заменяет
+им соответствующие столбцы входного тензора. В примере это профиль пользователя: пол, возраст, рост и вес;
+длительность, пульс и температура приходят в запросе. Запросы без `user_id` к базе не обращаются, и её
+недоступность не влияет на готовность реплик.
+
+```bash
+infer() { curl -s localhost:8080/v2/models/calories/infer -H 'Content-Type: application/json' -d @examples/request-db.json; }
+infer    # вес 72 кг -> 323.80 ккал
+kubectl exec deploy/inference-redis -- redis-cli SET features:user-1 '{"Gender": 1, "Age": 28, "Height": 175, "Weight": 95}'
+infer    # вес 95 кг -> 333.94 ккал
+```
+
+Клиент Redis ([`app/features.py`](app/features.py)) написан на стандартной библиотеке: список зависимостей образа
+ограничен условиями курса. Пароль в [`k8s/redis.yaml`](k8s/redis.yaml) тестовый и действует только внутри
+локального кластера; для настоящей базы Secret создают отдельно и в репозиторий не кладут.
+
 ## Структура репозитория
 
 ```
@@ -343,6 +427,7 @@ app/
   schemas.py       Pydantic-схемы; схемы запроса строятся из сигнатуры модели
   runtime.py       загрузка ONNX и NumPy-исполнитель графа
   middleware.py    лимит размера тела (413 в формате протокола)
+  features.py      чтение признаков пользователя из Redis
   config.py        настройки из переменных окружения
   __main__.py      точка входа: python -m app (uvicorn, воркеры)
 models/calories/1/model.onnx   исправленная модель (артефакт scripts/build_model.py)
@@ -351,6 +436,10 @@ scripts/
   check_sbom.py    проверка SBOM по списку разрешённых библиотек
 tests/             pytest: runtime (сверка с onnxruntime и onnx.reference) и API (контракт, 50+ негативных кейсов)
 loadtest/          Locust-сценарий, скрипты прогона и анализа, results/ — сырые результаты
+k8s/               манифесты Kubernetes (ДЗ2)
+check.yaml         параметры скрипта проверки ДЗ2
+examples/          примеры inference-запросов
+cluster/kind.yaml  локальный кластер
 docs/step_load.png график ступенчатой нагрузки
 Dockerfile, .dockerignore, requirements.txt (lock с хешами), pyproject.toml, uv.lock
 .github/workflows/ci.yml

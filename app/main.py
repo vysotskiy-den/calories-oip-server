@@ -2,14 +2,17 @@
 
 Spec: https://github.com/kserve/open-inference-protocol (rest_predict_v2.yaml).
 
-Every error is returned as ``{"error": "<message>"}`` with a 4xx status:
+Every error is returned as ``{"error": "<message>"}``:
 400 invalid request, 404 unknown model/version/route, 405 wrong method,
-413 body too large. A 500 would be a bug.
+413 body too large. A request that asks for stored features gets 503 when the
+feature store is unavailable. A 500 would be a bug.
 """
 
 import logging
+import re
 from typing import Annotated, Any
 
+import numpy as np
 from fastapi import Body, FastAPI, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
@@ -19,6 +22,7 @@ from starlette.exceptions import HTTPException
 
 from . import __version__
 from .config import Settings
+from .features import FeatureStore, FeatureStoreError
 from .middleware import BodySizeLimitMiddleware
 from .runtime import InferenceError, OnnxModel
 from .schemas import (
@@ -37,6 +41,7 @@ log = logging.getLogger("app")
 
 SERVER_NAME = "calories-oip-server"
 PLATFORM = "onnx"
+USER_ID = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 _ERR = {"model": ErrorResponse}
 NOT_FOUND = {404: {**_ERR, "description": "Unknown model or model version"}}
@@ -44,6 +49,7 @@ INFER_ERRORS = {
     400: {**_ERR, "description": "Malformed request or tensor that does not match the model"},
     **NOT_FOUND,
     413: {**_ERR, "description": "Request body is too large"},
+    503: {**_ERR, "description": "The feature store is unavailable (`parameters.user_id` only)"},
 }
 
 
@@ -114,10 +120,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             MetadataTensor(name=s.name, datatype=s.datatype, shape=list(s.shape))
             for s in model.outputs
         ],
-        parameters={k: model.metadata[k] for k in ("source", "features") if k in model.metadata}
-        or None,
+        parameters={
+            # Tells image versions apart: the model itself is the same file in all of them.
+            "server_version": __version__,
+            **{k: model.metadata[k] for k in ("source", "features") if k in model.metadata},
+        },
     ).model_dump(exclude_none=True)
     outputs_by_name = {s.name: s for s in model.outputs}
+
+    feature_store = None
+    if settings.feature_db_host:
+        feature_store = FeatureStore(
+            settings.feature_db_host,
+            settings.feature_db_port,
+            settings.feature_db_password,
+            schemas.feature_names,
+        )
 
     def check_model(model_name: str, model_version: str | None = None) -> None:
         if model_name != settings.model_name:
@@ -208,8 +226,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ------------------------------------------------------------ inference
 
-    def run_inference(request: Any) -> JSONResponse:
+    async def apply_stored_features(user_id: Any, feeds: dict[str, np.ndarray]) -> None:
+        """Overwrite the columns of the input tensor that the store has values for."""
+        if not isinstance(user_id, str) or not USER_ID.fullmatch(user_id):
+            raise HTTPException(400, f"parameters.user_id must match {USER_ID.pattern}")
+        if feature_store is None:
+            raise HTTPException(400, "parameters.user_id: the feature store is not configured")
+        try:
+            stored = await feature_store.get(user_id)
+        except FeatureStoreError as exc:
+            log.warning("feature lookup failed: %s", exc)
+            raise HTTPException(503, str(exc)) from exc
+        if stored is None:
+            raise HTTPException(404, f"no stored features for user '{user_id}'")
+        (tensor,) = feeds.values()
+        for name, value in stored.items():
+            tensor[:, schemas.feature_names.index(name)] = value
+
+    async def run_inference(request: Any) -> JSONResponse:
         feeds = {tensor.name: tensor.to_numpy() for tensor in request.inputs}
+        if request.parameters and "user_id" in request.parameters:
+            await apply_stored_features(request.parameters["user_id"], feeds)
         try:
             results = model.predict(feeds)
         except InferenceError as exc:
@@ -247,9 +284,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         model_name: str,
         request: Annotated[InferenceRequest, Body()],  # type: ignore[valid-type]
     ) -> JSONResponse:
-        """Run inference. Input `data` may be flat (row-major) or nested (one list per row)."""
+        """Run inference. Input `data` may be flat (row-major) or nested (one list per row).
+
+        `parameters.user_id` takes the features stored for that user from the feature store.
+        """
         check_model(model_name)
-        return run_inference(request)
+        return await run_inference(request)
 
     @app.post(
         "/v2/models/{model_name}/versions/{model_version}/infer",
@@ -265,7 +305,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     ) -> JSONResponse:
         """Run inference on a specific model version."""
         check_model(model_name, model_version)
-        return run_inference(request)
+        return await run_inference(request)
 
     app.openapi = lambda: _openapi(app, settings)  # type: ignore[method-assign]
     return app

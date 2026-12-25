@@ -1,0 +1,27 @@
+# Parameters for the course checker (./hw2-linux-amd64 --manifests)
+transport: http
+port: 80  # port of the Service "inference"
+request: examples/request.json
+container: inference
+
+# Bonus: update and rollback, visible as parameters.server_version in the model metadata
+updateImage: ghcr.io/vysotskiy-den/calories-oip-server-hw2:1.2.0
+
+# Bonus: HorizontalPodAutoscaler "inference", 2-3 replicas by CPU
+hpa: true
+
+# Bonus: feature store (Redis) with the password from the Secret "inference-db"
+db:
+  request: examples/request-db.json
+  deployment: inference-redis
+  container: redis
+  keys: [password]
+  # Changes the weight of user-1 from 72 to 95 kg
+  mutate:
+    - redis-cli
+    - SET
+    - features:user-1
+    - '{"Gender": 1, "Age": 28, "Height": 175, "Weight": 95}'
+  output: calories
+  before: [323.8019104003906]
+  after: [333.9351501464844]

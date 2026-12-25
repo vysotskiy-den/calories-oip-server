@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: inference-data
+  labels:
+    app.kubernetes.io/part-of: inference
+spec:
+  # Enough for one node; a multi-node cluster needs a ReadWriteMany/ReadOnlyMany storage class.
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 100Mi

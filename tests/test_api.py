@@ -253,7 +253,7 @@ def test_openapi_describes_exact_signature(client):
     assert tensor_schema["properties"]["datatype"]["const"] == "FP32"
     assert tensor_schema["properties"]["shape"]["prefixItems"][1]["const"] == 7
     post = spec["paths"]["/v2/models/{model_name}/infer"]["post"]
-    assert set(post["responses"]) == {"200", "400", "404", "413"}
+    assert set(post["responses"]) == {"200", "400", "404", "413", "503"}
     (param,) = post["parameters"]
     assert param["schema"]["enum"] == ["calories"]
 

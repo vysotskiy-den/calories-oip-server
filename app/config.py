@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 _DEFAULT_MODEL_PATH = (
@@ -35,6 +35,10 @@ class Settings:
     model_path: Path = _DEFAULT_MODEL_PATH
     max_batch_size: int = 1024
     max_body_bytes: int = 1024 * 1024
+    # Online feature store (Redis); lookups are disabled while the host is not set.
+    feature_db_host: str | None = None
+    feature_db_port: int = 6379
+    feature_db_password: str | None = field(default=None, repr=False)
     # Server process settings (used by ``python -m app``).
     host: str = "0.0.0.0"
     port: int = 8080
@@ -50,6 +54,9 @@ class Settings:
             model_path=Path(os.environ.get("MODEL_PATH", str(cls.model_path))),
             max_batch_size=_int_env("MAX_BATCH_SIZE", cls.max_batch_size),
             max_body_bytes=_int_env("MAX_BODY_BYTES", cls.max_body_bytes),
+            feature_db_host=os.environ.get("FEATURE_DB_HOST") or None,
+            feature_db_port=_int_env("FEATURE_DB_PORT", cls.feature_db_port),
+            feature_db_password=os.environ.get("FEATURE_DB_PASSWORD") or None,
             host=os.environ.get("HOST", cls.host),
             port=_int_env("PORT", cls.port),
             workers=_int_env("WORKERS", cls.workers),
