@@ -1,6 +1,6 @@
 [project]
 name = "calories-oip-server"
-version = "1.1.0"
+version = "1.2.0"
 description = "Open Inference Protocol (v2, REST) server for the calories-burned-predictor ONNX model"
 readme = "README.md"
 requires-python = ">=3.13,<3.14"
